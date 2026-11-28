@@ -76,6 +76,10 @@ AppImage 内置 Python、SDL2、FreeType、ffmpeg / ffprobe、dwebp、中文字�
 WA2_AUTO_INSTALL=0 ./run.sh
 ~~~
 
+### Windows x64
+
+原生 Windows 构建、可双击的 EXE、公共资源加单独 2x / 4x / 8x 素材包，见 [Windows 指南](windows/README.md)。不使用 WSL 或 Linux AppImage。
+
 ### macOS
 
 macOS（Apple 芯片与 Intel）不使用 AppImage，`run.sh` 直接从源码构建。需要 Xcode 命令行工具和 [Homebrew](https://brew.sh)；缺少 SDL2、FreeType 或 ffmpeg 时，脚本会以当前用户执行 `brew install sdl2 freetype ffmpeg webp`，无需管理员密码。
@@ -254,7 +258,7 @@ AppImage 只包含引擎与运行组件，不随 Git 克隆下载。游戏素材
 <details>
 <summary><strong>支持 Windows、macOS 或其他 CPU 架构吗？</strong></summary>
 
-当前 AppImage 的打包目标为 Linux x86_64。macOS 从源码构建运行，见上文 [macOS](#macos) 一节。Windows 和其他架构尚未完成支持验证；不能直接使用此 AppImage。
+当前 AppImage 的打包目标为 Linux x86_64。macOS 从源码构建运行，见上文 [macOS](#macos) 一节。Windows x64 可单独构建原生引擎，见 [Windows 指南](windows/README.md)；其他架构尚待验证。
 
 </details>
 

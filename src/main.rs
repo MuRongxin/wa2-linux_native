@@ -34,8 +34,24 @@ fn require_chinese_font() {
     }
 }
 
+mod platform;
+#[cfg(windows)]
+mod winlib;
+#[cfg(all(windows, not(target_pointer_width = "64")))]
+compile_error!("Windows builds require an x64 target (the FreeType record offsets are for Win64).");
+
 fn main() {
+    #[cfg(windows)]
+    if std::env::var_os("WA2_DATA").is_none() {
+        if let Ok(exe) = std::env::current_exe() {
+            let data = exe.with_file_name("data");
+            if data.join("script").is_dir() { std::env::set_var("WA2_DATA", data); }
+        }
+    }
+
     let args: Vec<String> = std::env::args().collect();
+    #[cfg(windows)]
+    let args = if args.len() == 1 { vec![args[0].clone(), "title".into()] } else { args };
     if args.len() < 2 {
         print_usage();
         return;
@@ -501,7 +517,7 @@ fn main() {
                 }
             }
         }
-        "run" => {
+        "run" | "resume-quick" => {
             // wa2-native run [start_id]                                  (data tree)
             // wa2-native run <script_dir> <font.tga> <charset.txt> <bg_dir> <start_id> [bgm] [voice_dir]
             let mut win = match sdl2::Sdl::new("wa2-native", 1280, 720) {
@@ -522,9 +538,17 @@ fn main() {
                     require_chinese_font();
                 }
                 let mut rt = Runtime::new(&win, &session);
-                if let Err(e) = run_game(&mut win, &font, &session, &start_id, &mut rt) {
-                    eprintln!("run error: {}", e);
-                }
+                let result = if args[1] == "resume-quick" {
+                    let Some(snap) = save::SaveState::load_from(&save::quick_path()) else {
+                        eprintln!("no readable quick save");
+                        std::process::exit(1);
+                    };
+                    eprintln!("resume-quick: scene {}", snap.scene);
+                    run_game_from(&mut win, &font, &session, snap, &mut rt)
+                } else {
+                    run_game(&mut win, &font, &session, &start_id, &mut rt)
+                };
+                if let Err(e) = result { eprintln!("run error: {e}"); }
                 render::text::log_missing_glyph_stats();
                 return;
             }
@@ -847,7 +871,7 @@ fn scale_mode() -> ScaleMode {
 /// pixels are supersampling). `WA2_RENDER_SCALE=auto` keeps the old
 /// window-sized decoding, a number forces one scale.
 fn decode_scale_for_window(win: &sdl2::Sdl) -> u32 {
-    let (w, h) = win.window_size();
+    let (w, h) = win.output_size();
     match scale_mode() {
         ScaleMode::Forced(n) => n,
         ScaleMode::Window => render_scale_for(w, h),
@@ -875,10 +899,15 @@ fn render_art_scale() -> u32 {
 
 /// Report and apply the decode scale for the current window.
 fn set_render_art_scale(win: &sdl2::Sdl) {
-    let (w, h) = win.window_size();
+    let (w, h) = win.output_size();
     let want = decode_scale_for_window(win);
     static REPORTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
     REPORTED.get_or_init(|| {
+        #[cfg(windows)]
+        {
+            let (logical_w, logical_h) = win.window_size();
+            eprintln!("display: window coordinates {}x{}; render output {}x{} pixels", logical_w, logical_h, w, h);
+        }
         let why = match scale_mode() {
             ScaleMode::Forced(n) => format!("forced {}x by WA2_RENDER_SCALE", n),
             ScaleMode::Window => "auto: window-sized decoding".to_string(),
@@ -2026,7 +2055,7 @@ fn run_game_at(
     const H: u32 = 720;
     // The art is laid out at 1280x720 and stretched to the window; the
     // dialogue is rasterized at the window's own size so it stays sharp.
-    let mut win_size = win.window_size();
+    let mut win_size = win.output_size();
     // The command bar, the message-window sheets, the voice index, the mixer
     // and the sprite bank all live in the Runtime, so a quick load replaces
     // the scene state instead of the whole engine. The dialogue font is
@@ -2335,7 +2364,7 @@ fn run_game_at(
             it.restore(snap.vm);
         }
         'events: loop {
-        win_size = win.window_size();
+        win_size = win.output_size();
         if decode_scale_for_window(win) != render_art_scale() {
             set_render_art_scale(win);
         }
@@ -3144,15 +3173,23 @@ fn run_game_at(
                                     play_ui_se(mixer.as_ref(), ui_se.as_deref());
                                     break n as u32
                                 }
-                                sdl2::Input::Pointer { x, y, pressed } => {
-                                    let (sx, sy) = win.surface_pos(x, y, W, H);
+                                event @ (sdl2::Input::Pointer { .. } |
+                                    sdl2::Input::Nav(sdl2::NavKey::QuickSave | sdl2::NavKey::QuickLoad)) => {
+                                    let ((sx, sy), pressed, command) = match event {
+                                        sdl2::Input::Pointer { x, y, pressed } => {
+                                            let pos = win.surface_pos(x, y, W, H);
+                                            (pos, pressed, bar.hit(pos.0, pos.1))
+                                        }
+                                        sdl2::Input::Nav(sdl2::NavKey::QuickSave) => ((0, 0), true, Some(cmdbar::Cmd::QuickSave)),
+                                        _ => ((0, 0), true, Some(cmdbar::Cmd::QuickLoad)),
+                                    };
                                     if cmd_skip && pressed {
                                         cmd_skip = false;
                                         window = dialog_open(user_hide);
                                         continue;
                                     }
                                     // Command bar takes priority over the choices.
-                                    if let Some(cmd) = bar.hit(sx, sy) {
+                                    if let Some(cmd) = command {
                                         // The cursor left the rows for the command bar.
                                         hover = None;
                                         if pressed {
@@ -3420,7 +3457,7 @@ fn run_game_at(
                             // untouched - this redraws the same line.
                             if line_redraw {
                                 line_redraw = false;
-                                win_size = win.window_size();
+                                win_size = win.output_size();
                                 line_base = None;
                                 line_done = true;
                                 cur_surf = draw_scene(
@@ -3671,8 +3708,16 @@ fn run_game_at(
                                         vfont.as_mut(),
                                     );
                                 }
-                                sdl2::Input::Pointer { x, y, pressed } => {
-                                    let (sx, sy) = win.surface_pos(x, y, W, H);
+                                event @ (sdl2::Input::Pointer { .. } |
+                                    sdl2::Input::Nav(sdl2::NavKey::QuickSave | sdl2::NavKey::QuickLoad)) => {
+                                    let ((sx, sy), pressed, command) = match event {
+                                        sdl2::Input::Pointer { x, y, pressed } => {
+                                            let pos = win.surface_pos(x, y, W, H);
+                                            (pos, pressed, bar.hit(pos.0, pos.1))
+                                        }
+                                        sdl2::Input::Nav(sdl2::NavKey::QuickSave) => ((0, 0), true, Some(cmdbar::Cmd::QuickSave)),
+                                        _ => ((0, 0), true, Some(cmdbar::Cmd::QuickLoad)),
+                                    };
                                     // In fast-forward mode every left click is
                                     // an exit gesture, regardless of where it
                                     // lands. Do this before command-bar hit
@@ -3688,7 +3733,7 @@ fn run_game_at(
                                         }
                                         continue 'wait;
                                     }
-                                    match bar.hit(sx, sy) {
+                                    match command {
                                         Some(cmd) if pressed => match cmd {
                                             cmdbar::Cmd::Auto => {
                                                 cmd_auto = !cmd_auto;
@@ -4213,7 +4258,7 @@ fn rewind_step(
             }
         }
     }
-    let win_size = win.window_size();
+    let win_size = win.output_size();
     *cur_surf = draw_scene(
         bg,
         last_text,
@@ -5965,7 +6010,7 @@ fn browse_cg(
     let mut thumb_source_scale = 0u32;
     loop {
         let page = sel / cg::PER_PAGE;
-        let (ww, wh) = win.window_size();
+        let (ww, wh) = win.output_size();
         let ww = ww.max(1) as u32;
         let wh = wh.max(1) as u32;
         let (preview_w, preview_h) = cg::preview_box(ww, wh);
@@ -6228,14 +6273,14 @@ fn view_cg(
             centre = None;
             if std::env::var_os("WA2_DEBUG_CG").is_some() {
                 if let Some(ref im) = img {
-                    eprintln!("cg: view {} decoded={}x{} window={:?}", stem, im.width, im.height, win.window_size());
+                    eprintln!("cg: view {} decoded={}x{} window={:?}", stem, im.width, im.height, win.output_size());
                 } else {
                     eprintln!("cg: view {} FAILED to decode", stem);
                 }
             }
         }
         let z = CG_ZOOMS[zoom];
-        let (ww, wh) = win.window_size();
+        let (ww, wh) = win.output_size();
         let ww = ww.max(1) as u32;
         let wh = wh.max(1) as u32;
         let mut frame = render::Surface::new(ww, wh, [0, 0, 0, 255]);
@@ -6427,7 +6472,7 @@ fn browse_novels(
     let mut head_px = 0u32;
     let mut sel = 0usize;
     loop {
-        let (ww, wh) = win.window_size();
+        let (ww, wh) = win.output_size();
         let ww = ww.max(1);
         let wh = wh.max(1);
         if let Some(ref img) = street {
@@ -6596,7 +6641,7 @@ fn browse_voice_messages(
     // Stream slot plus what it belongs to, so its row can be marked playing.
     let mut playing: Option<(usize, usize, usize)> = None;
     loop {
-        let (ww, wh) = win.window_size();
+        let (ww, wh) = win.output_size();
         let ww = ww.max(1) as u32;
         let wh = wh.max(1) as u32;
         let sx = |x: i32| x * ww as i32 / W as i32;
@@ -7378,7 +7423,7 @@ fn run_special(
             }
             _ => {}
         }
-        let (ww, wh) = win.window_size();
+        let (ww, wh) = win.output_size();
         let ww = ww.max(1);
         let wh = wh.max(1);
         let target = (Y0 + sel as i32 * PITCH) as f32;
@@ -7594,7 +7639,7 @@ fn run_music(
         }
         let page_size = 39usize;
         let top = (selected / page_size) * page_size;
-        let (ww, wh) = win.window_size();
+        let (ww, wh) = win.output_size();
         let ww = ww.max(1) as u32;
         let wh = wh.max(1) as u32;
         let sx = |x: i32| (x as u32 * ww / W).max(0);
@@ -7882,7 +7927,7 @@ fn run_title(
     let mut street_scaled: Option<(i32, i32, render::Surface)> = None;
 
     if std::env::var_os("WA2_DEBUG_INPUT").is_some() {
-        let (ww, wh) = win.window_size();
+        let (ww, wh) = win.output_size();
         eprintln!("title: window_size = {}x{}", ww, wh);
     }
     // 「画面模式」 applies as soon as the option screen is left.
@@ -7906,7 +7951,7 @@ fn run_title(
     let cg_preview_scale = if win.is_fullscreen() || win.is_maximized() { 4 } else { 2 };
     let cg_preview_dirs = cg::preview_dirs(bg_dirs, cg_preview_scale);
     let cg_stems = cg::cg_stems(&cg_preview_dirs);
-    let (cg_ww, cg_wh) = win.window_size();
+    let (cg_ww, cg_wh) = win.output_size();
     let (cg_pw, cg_ph) = cg::preview_box(cg_ww.max(1) as u32, cg_wh.max(1) as u32);
     let cg_warmup_stems: Vec<String> = cg_stems
         .into_iter()
@@ -8001,7 +8046,7 @@ fn run_title(
         }
 
         // ---- animate the highlight bar and the street ----------------------
-        let (ww, wh) = win.window_size();
+        let (ww, wh) = win.output_size();
         let ww = ww.max(1);
         let wh = wh.max(1);
         slide_bar(&mut bar_y, item_y(sel), wh);
@@ -8262,12 +8307,12 @@ fn play_movie(
         format!("{}1", name.to_ascii_lowercase()),
     ];
     let mut path = None;
+    let original = movie_dir.parent().map(|p| p.join("movie"));
     'outer: for cand in &cands {
-        for ext in [".wmv", ".asf", ".WMV", ".ASF", ".pak", ".PAK"] {
-            let p = movie_dir.join(format!("{}{}", cand, ext));
-            if p.is_file() {
-                path = Some(p);
-                break 'outer;
+        for dir in std::iter::once(movie_dir).chain(original.as_deref()) {
+            for ext in [".wmv", ".asf", ".WMV", ".ASF", ".pak", ".PAK"] {
+                let p = dir.join(format!("{}{}", cand, ext));
+                if p.is_file() { path = Some(p); break 'outer; }
             }
         }
     }
@@ -8433,6 +8478,7 @@ fn print_usage() {
     println!("  wa2-native sjis <file>          decode CP932 bytes to UTF-8");
     println!("  wa2-native text-info <txt>      parse a scenario text page");
     println!("  wa2-native scene <txt> <font> <charset> <bg.tga> <out.tga>  render a scene");
+    println!("  wa2-native resume-quick  resume from the quick-save slot (F5: save, F9: load)");
     println!("  wa2-native font-test <font.tga> <charset.txt> <out.tga> [text]  atlas glyph sheet");
     println!("  wa2-native font-sample <out.tga> [w] [h]  vector-font specimen sheet (WA2_FONT*)");
 }

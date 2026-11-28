@@ -1,0 +1,30 @@
+name: Windows port checks
+on:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build engine and offline launchers
+        shell: pwsh
+        run: |
+          cargo build --locked --release
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ./windows/build-launchers.ps1 -OutDir "$env:RUNNER_TEMP/wa2-launchers"
+      - name: Test without private game content
+        shell: pwsh
+        run: |
+          cargo test --locked save::tests
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo test --locked audio::mixer::handle_tests
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -B -m unittest discover -s windows/packs
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo check --locked --tests

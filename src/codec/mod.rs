@@ -5,3 +5,6 @@ pub mod lzss;
 pub mod sjis;
 pub mod sjis_table;
 pub mod tga;
+
+#[cfg(windows)]
+mod win_webp;
