@@ -8,7 +8,6 @@
 use super::tga::{self, TgaImage};
 use std::io::Read;
 use std::path::Path;
-use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Art scale implied by a `*_2x`, `*_4x` or `*_8x` sibling directory.
@@ -294,10 +293,12 @@ fn downsample_image(img: TgaImage, target_scale: u32, source_scale: u32) -> TgaI
 /// a window-sized background never materializes at its full 8x size. ffmpeg
 /// stays as a fallback for systems without libwebp's tools.
 fn decode_webp_dwebp(path: &Path, resize: Option<(u32, u32)>) -> Result<TgaImage, String> {
+    #[cfg(windows)]
+    if let Some(img) = super::win_webp::decode(path, resize) { return Ok(img); }
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let token = COUNTER.fetch_add(1, Ordering::Relaxed);
     let temp = std::env::temp_dir().join(format!("wa2-webp-{}-{}.pam", std::process::id(), token));
-    let mut command = Command::new("dwebp");
+    let mut command = crate::platform::tool("dwebp");
     command.args(["-quiet", "-pam"]);
     if let Some((width, height)) = resize {
         command
@@ -362,7 +363,7 @@ fn decode_webp_ratio(path: &Path, target: u32, source: u32) -> Result<TgaImage, 
 }
 
 fn decode_webp_filter(path: &Path, filter: Option<String>) -> Result<TgaImage, String> {
-    let mut command = Command::new("ffmpeg");
+    let mut command = crate::platform::tool("ffmpeg");
     command.args(["-v", "error", "-i"])
         .arg(path);
     if let Some(filter) = filter {

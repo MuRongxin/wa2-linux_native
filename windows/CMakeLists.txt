@@ -1,0 +1,5 @@
+cmake_minimum_required(VERSION 3.18)
+project(wa2_windows_webp C)
+find_package(WebP CONFIG REQUIRED)
+add_library(wa2-webp-bridge SHARED webp-bridge.c)
+target_link_libraries(wa2-webp-bridge PRIVATE WebP::webp)

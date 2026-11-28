@@ -10,6 +10,7 @@
 
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
@@ -33,6 +34,11 @@ fn le_u32(b: &[u8]) -> u32 {
 /// filename makes names such as `ギター.tga` appear as mojibake and prevents
 /// the engine from resolving the name decoded from the script.  Decode valid
 /// names while extracting; retain the raw-byte fallback for a malformed entry.
+#[cfg(windows)]
+fn out_path(out_dir: &Path, raw_name: &[u8]) -> PathBuf {
+    super::windows_out_path(out_dir, raw_name)
+}
+#[cfg(not(windows))]
 fn out_path(out_dir: &Path, raw_name: &[u8]) -> PathBuf {
     let mut pb = out_dir.to_path_buf();
     for comp in raw_name.split(|&b| b == b'/' || b == b'\\') {

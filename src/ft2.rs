@@ -38,6 +38,9 @@
 use std::ffi::CString;
 use std::os::raw::{c_char, c_int, c_long, c_uchar, c_uint, c_ulong, c_void};
 
+#[cfg(windows)]
+use crate::winlib::{dlopen, dlsym};
+#[cfg(not(windows))]
 extern "C" {
     fn dlopen(filename: *const c_char, flag: c_int) -> *mut c_void;
     fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
@@ -47,7 +50,9 @@ const RTLD_NOW: c_int = 2;
 
 /// FreeType runtime names, tried in order (see `SDL_LIBS` in sdl2.rs for why
 /// macOS lists absolute paths).
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+const FT_LIBS: &[&str] = &["freetype.dll"];
+#[cfg(not(any(windows, target_os = "macos")))]
 const FT_LIBS: &[&str] = &["libfreetype.so.6", "libfreetype.so"];
 #[cfg(target_os = "macos")]
 const FT_LIBS: &[&str] = &[
@@ -86,21 +91,22 @@ const FT_PIXEL_MODE_GRAY: u8 = 2;
 /// FT_KERNING_DEFAULT: kerning scaled to the current size, in 26.6 pixels.
 const FT_KERNING_DEFAULT: c_uint = 0;
 
-// Struct offsets, see the module comment. The face-level units_per_EM,
+// LP64 offsets (Unix) and LLP64 offsets (Windows x64), measured with offsetof
+// from the public FT_FaceRec, FT_GlyphSlotRec and FT_SizeRec declarations. The face-level units_per_EM,
 // ascender, descender and height (@136/@138/@140/@142) are deliberately not
 // read: the size object carries the same metrics already scaled to pixels.
 const FACE_NUM_FACES: usize = 0;
-const FACE_FACE_INDEX: usize = 8;
-const FACE_FAMILY_NAME: usize = 40;
-const FACE_STYLE_NAME: usize = 48;
-const FACE_GLYPH: usize = 152;
-const FACE_SIZE: usize = 160;
+const FACE_FACE_INDEX: usize = if cfg!(windows) { 4 } else { 8 };
+const FACE_FAMILY_NAME: usize = if cfg!(windows) { 24 } else { 40 };
+const FACE_STYLE_NAME: usize = if cfg!(windows) { 32 } else { 48 };
+const FACE_GLYPH: usize = if cfg!(windows) { 120 } else { 152 };
+const FACE_SIZE: usize = if cfg!(windows) { 128 } else { 160 };
 const SLOT_FACE: usize = 8;
-const SLOT_FORMAT: usize = 144;
-const SLOT_HORI_ADVANCE: usize = 80;
-const SLOT_BITMAP: usize = 152;
-const SLOT_BITMAP_LEFT: usize = 192;
-const SLOT_BITMAP_TOP: usize = 196;
+const SLOT_FORMAT: usize = if cfg!(windows) { 96 } else { 144 };
+const SLOT_HORI_ADVANCE: usize = if cfg!(windows) { 64 } else { 80 };
+const SLOT_BITMAP: usize = if cfg!(windows) { 104 } else { 152 };
+const SLOT_BITMAP_LEFT: usize = if cfg!(windows) { 144 } else { 192 };
+const SLOT_BITMAP_TOP: usize = if cfg!(windows) { 148 } else { 196 };
 // Inside FT_Bitmap (40 bytes):
 const BM_ROWS: usize = 0;
 const BM_WIDTH: usize = 4;
@@ -108,18 +114,21 @@ const BM_PITCH: usize = 8;
 const BM_BUFFER: usize = 16;
 const BM_PIXEL_MODE: usize = 26;
 // Inside FT_SizeRec, relative to the size pointer:
-const SIZE_METRICS_ASCENDER: usize = 48;
-const SIZE_METRICS_DESCENDER: usize = 56;
-const SIZE_METRICS_HEIGHT: usize = 64;
+const SIZE_METRICS_ASCENDER: usize = if cfg!(windows) { 36 } else { 48 };
+const SIZE_METRICS_DESCENDER: usize = if cfg!(windows) { 40 } else { 56 };
+const SIZE_METRICS_HEIGHT: usize = if cfg!(windows) { 44 } else { 64 };
 
 type FtError = c_int;
 
 struct Fns {
+    #[cfg(windows)]
+    new_memory_face: unsafe extern "C" fn(*mut c_void, *const u8, c_long, c_long, *mut *mut c_void) -> FtError,
+    #[cfg(not(windows))]
     new_face: unsafe extern "C" fn(*mut c_void, *const c_char, c_long, *mut *mut c_void) -> FtError,
     set_pixel_sizes: unsafe extern "C" fn(*mut c_void, c_uint, c_uint) -> FtError,
     select_charmap: unsafe extern "C" fn(*mut c_void, c_int) -> FtError,
     get_char_index: unsafe extern "C" fn(*mut c_void, c_ulong) -> c_uint,
-    get_kerning: unsafe extern "C" fn(*mut c_void, c_uint, c_uint, c_uint, *mut [i64; 2]) -> FtError,
+    get_kerning: unsafe extern "C" fn(*mut c_void, c_uint, c_uint, c_uint, *mut [c_long; 2]) -> FtError,
     load_glyph: unsafe extern "C" fn(*mut c_void, c_uint, c_int) -> FtError,
     render_glyph: unsafe extern "C" fn(*mut c_void, c_int) -> FtError,
     done_face: unsafe extern "C" fn(*mut c_void) -> FtError,
@@ -161,6 +170,9 @@ pub struct Metrics {
 
 /// An open font file at one pixel size.
 pub struct Ft {
+    // FT_New_Memory_Face borrows this allocation until FT_Done_Face.
+    #[cfg(windows)]
+    _font_file: std::sync::Arc<Vec<u8>>,
     library: *mut c_void,
     face: *mut c_void,
     size: u32,
@@ -173,6 +185,19 @@ unsafe fn sym(lib: *mut c_void, name: &str) -> Option<*mut c_void> {
     let c = CString::new(name).ok()?;
     let p = dlsym(lib, c.as_ptr());
     if p.is_null() { None } else { Some(p) }
+}
+
+#[cfg(windows)]
+fn shared_font_file(path: &str) -> Option<std::sync::Arc<Vec<u8>>> {
+    use std::{collections::HashMap, sync::{Arc, Mutex, OnceLock, Weak}};
+    static FILES: OnceLock<Mutex<HashMap<String, Weak<Vec<u8>>>>> = OnceLock::new();
+    let mut cache = FILES.get_or_init(Default::default).lock().ok()?;
+    if let Some(bytes) = cache.get(path).and_then(Weak::upgrade) { return Some(bytes); }
+    if std::fs::metadata(path).ok()?.len() > c_long::MAX as u64 { return None; }
+    let bytes = Arc::new(std::fs::read(path).ok()?);
+    if bytes.len() > c_long::MAX as usize { return None; }
+    cache.insert(path.to_owned(), Arc::downgrade(&bytes));
+    Some(bytes)
 }
 
 impl Ft {
@@ -201,6 +226,9 @@ impl Ft {
                 std::mem::transmute(sym(lib, "FT_Init_FreeType")?);
             let fns = Fns {
                 done_library: std::mem::transmute(sym(lib, "FT_Done_FreeType")?),
+                #[cfg(windows)]
+                new_memory_face: std::mem::transmute(sym(lib, "FT_New_Memory_Face")?),
+                #[cfg(not(windows))]
                 new_face: std::mem::transmute(sym(lib, "FT_New_Face")?),
                 set_pixel_sizes: std::mem::transmute(sym(lib, "FT_Set_Pixel_Sizes")?),
                 select_charmap: std::mem::transmute(sym(lib, "FT_Select_Charmap")?),
@@ -214,15 +242,23 @@ impl Ft {
             if init(&mut library) != 0 {
                 return None;
             }
-            let cpath = CString::new(path).ok()?;
             let mut face: *mut c_void = std::ptr::null_mut();
-            if (fns.new_face)(library, cpath.as_ptr(), face_index as c_long, &mut face) != 0
-                || face.is_null()
-            {
+            #[cfg(windows)]
+            let file = match shared_font_file(path) {
+                Some(bytes) => bytes,
+                None => { (fns.done_library)(library); return None; }
+            };
+            #[cfg(windows)]
+            let err = (fns.new_memory_face)(library, file.as_ptr(), file.len() as c_long, face_index as c_long, &mut face);
+            #[cfg(not(windows))]
+            let err = (fns.new_face)(library, CString::new(path).ok()?.as_ptr(), face_index as c_long, &mut face);
+            if err != 0 || face.is_null() {
                 let _ = (fns.done_library)(library);
                 return None;
             }
             let mut ft = Ft {
+                #[cfg(windows)]
+                _font_file: file,
                 library,
                 face,
                 size: 0,
@@ -292,12 +328,12 @@ impl Ft {
 
     /// Index of the open face inside its file.
     pub fn face_index(&self) -> i64 {
-        unsafe { self.read_i64(self.face, FACE_FACE_INDEX) }
+        unsafe { self.read_long(self.face, FACE_FACE_INDEX) }
     }
 
     /// How many faces the file holds.
     pub fn num_faces(&self) -> i64 {
-        unsafe { self.read_i64(self.face, FACE_NUM_FACES) }
+        unsafe { self.read_long(self.face, FACE_NUM_FACES) }
     }
 
     /// Kerning between two adjacent characters, in 26.6 fixed point at the
@@ -310,7 +346,7 @@ impl Ft {
             if l == 0 || r == 0 {
                 return 0;
             }
-            let mut delta = [0i64; 2];
+            let mut delta = [0 as c_long; 2];
             if (self.fns.get_kerning)(self.face, l, r, FT_KERNING_DEFAULT, &mut delta) != 0 {
                 return 0;
             }
@@ -345,7 +381,7 @@ impl Ft {
             }
             let left = self.read_i32(slot, SLOT_BITMAP_LEFT);
             let top = self.read_i32(slot, SLOT_BITMAP_TOP);
-            let advance_266 = self.read_i64(slot, SLOT_HORI_ADVANCE) as i32;
+            let advance_266 = self.read_long(slot, SLOT_HORI_ADVANCE) as i32;
             let mut mask = vec![0u8; width * rows];
             if rows > 0 && width > 0 {
                 let buf = self.read_ptr(slot, SLOT_BITMAP + BM_BUFFER) as *const c_uchar;
@@ -410,12 +446,12 @@ impl Ft {
     unsafe fn read_i32(&self, p: *mut c_void, off: usize) -> i32 {
         *(self.field(p, off) as *mut i32)
     }
-    unsafe fn read_i64(&self, p: *mut c_void, off: usize) -> i64 {
-        *(self.field(p, off) as *mut i64)
+    unsafe fn read_long(&self, p: *mut c_void, off: usize) -> i64 {
+        *(self.field(p, off) as *const c_long) as i64
     }
     /// A 26.6 fixed-point value rounded to whole pixels.
     unsafe fn fixed(&self, p: *mut c_void, off: usize) -> i32 {
-        let v = self.read_i64(p, off);
+        let v = self.read_long(p, off);
         ((v + 32) >> 6) as i32
     }
     /// A NUL-terminated C string field.

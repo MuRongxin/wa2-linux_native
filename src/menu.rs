@@ -922,9 +922,98 @@ impl Assets {
         }
     }
 
+    /// A fresh data-only installation has no pre-baked menu cache. Build its
+    /// caption-free base *and* hover layer once, not after each compositing
+    /// pass (where letters from a highlighted button may already be copied).
+    /// Only called when replacement vector labels are actually available.
+    fn prepare_caption_plates(&mut self, page: usize) {
+        if self.clean[page].is_none() {
+            if let Some(base) = self.base[page].as_ref() {
+                self.clean[page] = Some(into_image(bake_clean_page(base, page)));
+            }
+        }
+        if self.hover[page].is_none() {
+            if let (Some(state), Some(clean)) = (&self.cyan[page], &self.clean[page]) {
+                self.hover[page] = Some(into_image(clean_state_pixels(
+                    state, clean.width, clean.height, &clean.rgba, page,
+                )));
+            }
+        }
+    }
+
     pub fn available(&self) -> bool {
         self.base.iter().any(|b| b.is_some())
     }
+}
+
+fn into_image(s: Surface) -> TgaImage {
+    TgaImage { width: s.width, height: s.height, rgba: s.pixels }
+}
+
+/// The top banner and tabs contain text baked into the artwork. Unlike
+/// the vector labels, blitting them onto the 720p layout and scaling it up
+/// throws away actual pixels in a 2x/4x/8x source. Only these small sheets
+/// need a second, output-resolution copy; don't decode the entire menu at 8x.
+struct OutputChrome {
+    bucket: u32,
+    header: Option<TgaImage>,
+    tabs: Option<TgaImage>,
+}
+
+impl OutputChrome {
+    fn new(dirs: &[&Path], bucket: u32) -> Self {
+        let load = |stem: &str, w: u32, h: u32| {
+            if bucket <= 1 { return None; }
+            for dir in dirs {
+                for name in crate::codec::image::candidate_names(stem) {
+                    let p = dir.join(name);
+                    let Some((iw, ih)) = crate::codec::image::image_dimensions(&p) else { continue };
+                    if iw <= w || ih <= h || iw as u64 * h as u64 != ih as u64 * w as u64 {
+                        continue;
+                    }
+                    if let Ok(img) = crate::codec::image::decode_file_preview(&p, w * bucket, h * bucket) {
+                        return Some(img);
+                    }
+                }
+            }
+            None
+        };
+        Self { bucket,
+            header: load("sys_03000.tga", W, HEADER_H as u32),
+            tabs: load("sys_03011.tga", (3 * TAB_W) as u32, (3 * TAB_H) as u32),
+        }
+    }
+
+    fn paint(&self, frame: &mut Surface, scr: &Screen) {
+        let (w, h) = (frame.width, frame.height);
+        let x = |u: i32| (u as i64 * w as i64 / W as i64) as i32;
+        let y = |v: i32| (v as i64 * h as i64 / H as i64) as i32;
+        if let Some(img) = &self.header {
+            let dh = y(HEADER_H).max(1) as u32;
+            frame.fill_rect(0, 0, w, dh, [0, 0, 0, 255]);
+            frame.blit_region_scaled(img, 0, 0, img.width, img.height, 0, 0, w, dh, 255);
+        }
+        if let Some(img) = &self.tabs {
+            let (sw, sh) = (img.width / 3, img.height / 3);
+            let (dy, dh) = (y(TABS_Y), (y(TABS_Y + TAB_H) - y(TABS_Y)).max(1) as u32);
+            // Clear the low-resolution copy underneath (the tabs have alpha).
+            frame.fill_rect(0, dy, w, dh, [0, 0, 0, 255]);
+            for i in 0..3 {
+                let col = i as i32;
+                let row = if scr.page == i { 0 } else if scr.nav_hover == Some(NAV_TAB + i) { 1 } else { 2 };
+                let dx = x(TABS_X + col * TAB_W);
+                let dw = (x(TABS_X + (col + 1) * TAB_W) - dx).max(1) as u32;
+                frame.blit_region_scaled(img, col * sw as i32, row * sh as i32, sw, sh,
+                    dx, dy, dw, dh, 255);
+            }
+        }
+    }
+}
+
+/// Cache across small resize events. A 1440p renderer only needs 2x UI.
+fn chrome_bucket(w: u32, h: u32) -> u32 {
+    let pixels = w.div_ceil(W).max(h.div_ceil(H));
+    [1, 2, 4, 8].into_iter().find(|&n| n >= pixels).unwrap_or(8)
 }
 
 /// Which overlay a widget should be drawn from.
@@ -1367,7 +1456,7 @@ fn page_labs(page: usize) -> Vec<Lab> {
         0 => {
             v.push(head(36, 0, 220, "画面设置"));
             v.push(row(48, 20, 240, 28, "画面模式", ""));
-            v.push(btn(458, 14, 252, 36, "瞬间显示", "Window"));
+            v.push(btn(458, 14, 252, 36, "窗口模式", "Window"));
             v.push(btn(714, 14, 252, 36, "全屏模式", "Full Screen"));
             v.push(head(36, 54, 200, "文本设置"));
             v.push(row(40, 80, 250, 30, "文本显示速度", ""));
@@ -1479,7 +1568,10 @@ fn help_lines(page: usize) -> &'static [&'static str] {
 }
 
 fn using_cn_art(dirs: &[&Path]) -> bool {
-    dirs.iter().any(|d| d.file_name().and_then(|s| s.to_str()) == Some("bg_cn"))
+    dirs.iter().any(|d| matches!(
+        d.file_name().and_then(|s| s.to_str()),
+        Some("bg_cn" | "bg_cn_1x" | "bg_cn_2x" | "bg_cn_4x" | "bg_cn_8x")
+    ))
 }
 
 fn px_of(img: &TgaImage, x: i32, y: i32) -> [u8; 3] {
@@ -1564,19 +1656,21 @@ pub fn bake_clean_page(base: &TgaImage, page: usize) -> Surface {
     // disagrees. The caption regions have a known background (black plates for
     // the label column and the scale rows, a smooth gradient inside a button),
     // so rebuild those from the model instead of guessing (plan §1).
-    rebuild_caption_regions(&mut out, page);
+    rebuild_caption_regions(&mut out, base, page);
     out
 }
 
 /// Replace the baked captions of one page with the page's own background
 /// model. Runs once, in the bake; the runtime only blits the result.
-fn rebuild_caption_regions(s: &mut Surface, page: usize) {
+fn rebuild_caption_regions(s: &mut Surface, base: &TgaImage, page: usize) {
     // 1) Caption column: the art behind the labels and their dotted leaders is
     //    black. Keep the dim teal heading bars and section rules. The leaders
     //    run all the way to the buttons on every page; the ON/OFF pills sit in
     //    that strip on pages 1 and 2 and are drawn as-is, so their rectangles
     //    (plus their glow) are skipped.
-    let right = 480;
+    // The first option plates start at x=458; do not erase their left rim
+    // while clearing the dotted leaders in the label column.
+    let right = 458;
     let pills: Vec<(i32, i32, i32, i32)> = page_hots(page)
         .iter()
         .filter(|h| matches!(h.act, Act::Off(_)))
@@ -1639,8 +1733,8 @@ fn rebuild_caption_regions(s: &mut Surface, page: usize) {
             }
         }
     }
-    // 3) Button plates: their captions sit on a smooth gradient, so the
-    //    per-column median is the plate colour and glyphs stand out from it.
+    // 3) Start from the unmodified rim. Rebuild the centre of each plate
+    //    horizontally, preserving its original vertical gradient and bevel.
     for h in page_hots(page) {
         // Only option buttons. The ON/OFF pills are `Act::Off` and their baked
         // captions are already Chinese and always visible; scrubbing them left
@@ -1648,6 +1742,7 @@ fn rebuild_caption_regions(s: &mut Surface, page: usize) {
         if !matches!(h.act, Act::Opt(_, _)) {
             continue;
         }
+        s.blit_region(base, h.x, h.y, h.w as u32, h.h as u32, h.x, h.y);
         scrub_button_caption(s, &h);
     }
 }
@@ -1720,41 +1815,34 @@ fn structural_run(s: &Surface, x: i32, y: i32) -> bool {
 
 /// Erase one baked caption from a button plate.
 fn scrub_button_caption(s: &mut Surface, h: &Hot) {
-    let inset = 5;
-    let x0 = (h.x + inset).max(0);
-    let x1 = (h.x + h.w - inset).min(s.width as i32);
-    let y0 = (h.y + inset).max(0);
-    let y1 = (h.y + h.h - inset).min(s.height as i32);
-    if x1 - x0 < 16 || y1 - y0 < 10 {
-        return;
-    }
-    // The snow decorations sit in the outer eighth of the plate; only the
-    // centre carries the caption.
-    let cut = ((x1 - x0) / 8).max(4);
-    for x in (x0 + cut)..(x1 - cut) {
-        let n = (y1 - y0) as usize;
-        // Median of the column: the plate gradient is vertical, a glyph only
-        // covers a few rows of it.
-        let mut col = [0u8; 3];
-        for c in 0..3 {
-            let mut vals: Vec<u8> = (y0..y1)
-                .map(|y| s.pixels[((y as u32 * s.width + x as u32) * 4) as usize + c])
-                .collect();
-            vals.sort_unstable();
-            col[c] = vals[n / 2];
-        }
-        for y in y0..y1 {
-            let i = ((y as u32 * s.width + x as u32) * 4) as usize;
-            let p = [s.pixels[i], s.pixels[i + 1], s.pixels[i + 2]];
-            let d = (0..3)
-                .map(|c| (p[c] as i32 - col[c] as i32).abs())
-                .max()
-                .unwrap_or(0);
-            if d > 16 {
-                s.pixels[i] = col[0];
-                s.pixels[i + 1] = col[1];
-                s.pixels[i + 2] = col[2];
-                s.pixels[i + 3] = 255;
+    // Both outer caps are free of lettering. Use a small median from
+    // each cap on this *same scanline*. A median along a vertical column
+    // would flatten the bevel or retain whole columns of a thick glyph.
+    let pad = (h.w / 10).clamp(6, 24);
+    let x0 = (h.x + pad).max(2);
+    let x1 = (h.x + h.w - pad - 1).min(s.width as i32 - 3);
+    if x1 <= x0 { return; }
+    for y in h.y.max(0)..(h.y + h.h).min(s.height as i32) {
+        let start = y as usize * s.width as usize * 4;
+        let sample = |cx: i32| {
+            let mut rgb = [0u8; 3];
+            for c in 0..3 {
+                let mut band = [0u8; 5];
+                for (i, x) in (cx-2..=cx+2).enumerate() {
+                    band[i] = s.pixels[start + 4 * x as usize + c];
+                }
+                band.sort_unstable();
+                rgb[c] = band[2];
+            }
+            rgb
+        };
+        let (left, right) = (sample(x0), sample(x1));
+        let span = (x1-x0) as u32;
+        for x in x0..=x1 {
+            let u = (x-x0) as u32;
+            let i = start + 4*x as usize;
+            for c in 0..3 {
+                s.pixels[i+c] = ((left[c] as u32*(span-u) + right[c] as u32*u + span/2)/span) as u8;
             }
         }
     }
@@ -1763,6 +1851,10 @@ fn scrub_button_caption(s: &mut Surface, h: &Hot) {
 /// Clean copy of the hover/selected sheet: keep its rims, take the plates from
 /// the clean page so no baked caption survives.
 fn bake_clean_state(state: &TgaImage, clean: &Surface, page: usize) -> Surface {
+    clean_state_pixels(state, clean.width, clean.height, &clean.pixels, page)
+}
+
+fn clean_state_pixels(state: &TgaImage, width: u32, height: u32, clean: &[u8], page: usize) -> Surface {
     let mut s = Surface::new(state.width, state.height, [0, 0, 0, 255]);
     s.pixels.copy_from_slice(&state.rgba);
     for h in page_hots(page) {
@@ -1773,14 +1865,14 @@ fn bake_clean_state(state: &TgaImage, clean: &Surface, page: usize) -> Surface {
         }
         let inset = 3;
         let x0 = (h.x + inset).max(0);
-        let x1 = (h.x + h.w - inset).min(s.width as i32);
+        let x1 = (h.x + h.w - inset).min(s.width.min(width) as i32);
         let y0 = (h.y + inset).max(0);
-        let y1 = (h.y + h.h - inset).min(s.height as i32);
+        let y1 = (h.y + h.h - inset).min(s.height.min(height) as i32);
         for y in y0..y1 {
             for x in x0..x1 {
-                let si = ((y as u32 * clean.width + x as u32) * 4) as usize;
+                let si = ((y as u32 * width + x as u32) * 4) as usize;
                 let di = ((y as u32 * s.width + x as u32) * 4) as usize;
-                s.pixels[di..di + 4].copy_from_slice(&clean.pixels[si..si + 4]);
+                s.pixels[di..di + 4].copy_from_slice(&clean[si..si + 4]);
             }
         }
     }
@@ -3678,7 +3770,7 @@ pub fn run(
     mx: Option<&crate::audio::mixer::Mixer>,
     ui: Option<&crate::UiSound>,
 ) {
-    let assets = Assets::load(dirs);
+    let mut assets = Assets::load(dirs);
     if !assets.available() {
         eprintln!("menu: option screen artwork missing, cannot open");
         return;
@@ -3693,6 +3785,7 @@ pub fn run(
     };
     let mut dirty = false;
     let cn = using_cn_art(dirs);
+    let mut chrome = OutputChrome::new(dirs, 1);
     let mut menu_text: Option<MenuText> = None;
     let mut shown: Option<(String, Surface)> = None;
     let mut font_rows: Option<FontRows> = None;
@@ -4026,7 +4119,9 @@ pub fn run(
             dirty = false;
         }
 
-        let (ww, wh) = win.window_size();
+        // Mouse hit testing uses SDL window coordinates. Glyphs and the final
+        // frame, however, must target the renderer's physical pixels.
+        let (ww, wh) = win.output_size();
         let ww = ww.max(1);
         let wh = wh.max(1);
         // What the font band and the list should contain, computed before the
@@ -4061,6 +4156,9 @@ pub fn run(
                     .unwrap_or(true);
                 if stale {
                     menu_text = build_menu_text(scr.page, ww, wh);
+                    if menu_text.is_some() {
+                        assets.prepare_caption_plates(scr.page);
+                    }
                 }
             }
             let mut s = Surface::new(W, H, [0, 0, 0, 255]);
@@ -4082,6 +4180,9 @@ pub fn run(
             } else {
                 s.scaled_to(ww as u32, wh as u32)
             };
+            let bucket = chrome_bucket(frame.width, frame.height);
+            if chrome.bucket != bucket { chrome = OutputChrome::new(dirs, bucket); }
+            chrome.paint(&mut frame, &scr);
             if let Some(text) = menu_text.as_ref() {
                 paint_menu_text(&mut frame, text, scr.help_row);
             }
@@ -4202,6 +4303,38 @@ mod tests {
         for role in crate::render::text::FONT_ROLES {
             assert!(keys.iter().any(|k| k == role.ini_key()), "{} is not saved", role.ini_key());
         }
+    }
+
+    #[test]
+    fn hd_only_chinese_trees_get_labels_and_output_sized_chrome() {
+        assert!(using_cn_art(&[Path::new("data/bg_cn_4x")]));
+        assert!(!using_cn_art(&[Path::new("data/bg_4x")]));
+        assert_eq!(chrome_bucket(1280, 720), 1);
+        assert_eq!(chrome_bucket(2560, 1440), 2);
+        assert_eq!(chrome_bucket(3840, 2160), 4);
+        assert_eq!(page_labs(0).iter().filter(|lab| lab.text == "窗口模式").count(), 1);
+    }
+
+    #[test]
+    fn missing_cache_builds_both_button_plates_once() {
+        let sheet = || Surface::new(PAGE_W as u32, PAGE_H as u32, [0,0,0,255]);
+        let mut base = sheet();
+        let mut cyan = sheet();
+        let (x, y) = (560, 32);
+        base.fill_rect(48, 26, 8, 12, [245,245,245,255]);
+        cyan.fill_rect(x, y, 8, 12, [245,245,245,255]);
+        let mut a = Assets {
+            base:[Some(into_image(base)),None,None], clean:[None,None,None], hover:[None,None,None],
+            gold:[None,None,None], cyan:[Some(into_image(cyan)),None,None], header:None, tabs:None,
+            nav:None, defbtn:None, help:[None,None,None],
+        };
+        a.prepare_caption_plates(0);
+        assert_eq!(px_of(a.clean[0].as_ref().unwrap(),48,26), [0;3]);
+        assert_eq!(px_of(a.hover[0].as_ref().unwrap(),x,y), [0;3]);
+        let before = a.hover[0].as_ref().unwrap().rgba.as_ptr();
+        a.prepare_caption_plates(0);
+        assert_eq!(before, a.hover[0].as_ref().unwrap().rgba.as_ptr());
+        assert!(a.clean[1].is_none());
     }
 
     /// With a baked clean page there is nothing left to wipe at run time: one
@@ -4327,7 +4460,8 @@ mod tests {
             .collect();
         let mut ink = 0u32;
         for y in 0..PAGE_H as u32 {
-            for x in 8..478u32 {
+            // The option button rims start at x=458.
+            for x in 8..452u32 {
                 if pills
                     .iter()
                     .any(|&(x0, y0, x1, y1)| {

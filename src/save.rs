@@ -355,6 +355,16 @@ fn esc_list(v: &[String]) -> String {
 ///
 /// `date` is asked first because the epoch alone only gives UTC, and a slot
 /// caption showing the wrong hour is worse than shelling out once per save.
+#[cfg(windows)]
+pub fn now() -> String {
+    #[link(name = "kernel32")]
+    unsafe extern "system" { fn GetLocalTime(time: *mut [u16; 8]); }
+    let mut t = [0; 8]; // SYSTEMTIME: year, month, weekday, day, hour, minute, second, ms
+    unsafe { GetLocalTime(&mut t); }
+    format!("{:04}-{:02}-{:02} {:02}:{:02}", t[0], t[1], t[3], t[4], t[5])
+}
+
+#[cfg(not(windows))]
 pub fn now() -> String {
     if let Ok(out) = std::process::Command::new("date").arg("+%Y-%m-%d %H:%M").output() {
         let s = String::from_utf8_lossy(&out.stdout).trim().to_string();

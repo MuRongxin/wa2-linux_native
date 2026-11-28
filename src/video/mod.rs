@@ -5,7 +5,7 @@
 //! into the shared `Mixer`.
 
 use std::io::Read;
-use std::process::{Child, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdout, Stdio};
 
 pub struct Movie {
     child: Child,
@@ -26,7 +26,7 @@ impl Movie {
         // Probe: WA2 movies are ASF/WMV whose `r_frame_rate` is a bogus 1000/1
         // (timescale) and `avg_frame_rate` is 0/0, so derive fps from the decoded
         // packet count and the duration instead.
-        let out = Command::new("ffprobe")
+        let out = crate::platform::tool("ffprobe")
             .args(&["-v", "error", "-select_streams", "v:0", "-count_packets",
                     "-show_entries", "stream=width,height,duration,nb_read_packets",
                     "-of", "csv=p=0", path])
@@ -45,7 +45,7 @@ impl Movie {
                 if dur > 0.0 && n > 0.0 { fps = n / dur; }
             }
         }
-        let mut child = Command::new("ffmpeg")
+        let mut child = crate::platform::tool("ffmpeg")
             // Passthrough (`-vsync 0`) is essential: WA2's ASF containers declare
             // a bogus `r_frame_rate` of 1000/1, so ffmpeg's default frame-rate
             // conversion duplicates every decoded frame ~33x. The engine would
@@ -111,7 +111,7 @@ impl Drop for Movie {
 fn passthrough_flag() -> [&'static str; 2] {
     static FLAG: std::sync::OnceLock<[&'static str; 2]> = std::sync::OnceLock::new();
     *FLAG.get_or_init(|| {
-        let ok = Command::new("ffmpeg")
+        let ok = crate::platform::tool("ffmpeg")
             .args(&["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=s=16x16:d=0.1",
                     "-frames:v", "1", "-fps_mode", "passthrough", "-f", "null", "-"])
             .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
@@ -124,7 +124,7 @@ fn passthrough_flag() -> [&'static str; 2] {
 
 /// Does the container carry an audio stream? Some `mv*.pak` (silent cuts) do not.
 fn probe_audio(path: &str) -> bool {
-    let out = Command::new("ffprobe")
+    let out = crate::platform::tool("ffprobe")
         .args(&["-v", "error", "-select_streams", "a:0",
                 "-show_entries", "stream=codec_name", "-of", "csv=p=0", path])
         .output();

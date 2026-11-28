@@ -11,6 +11,9 @@ use std::ffi::CString;
 use std::os::raw::{c_char, c_int, c_void};
 use std::sync::{Mutex, OnceLock};
 
+#[cfg(windows)]
+use crate::winlib::{dlopen, dlsym};
+#[cfg(not(windows))]
 extern "C" {
     fn dlopen(filename: *const c_char, flag: c_int) -> *mut c_void;
     fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
@@ -85,6 +88,8 @@ pub struct Sdl {
     f_render_present: unsafe extern "C" fn(*mut c_void),
     f_render_read_pixels: unsafe extern "C" fn(*mut c_void, *const c_void, u32, *mut c_void, c_int) -> c_int,
     f_get_pixel_format_name: unsafe extern "C" fn(u32) -> *const c_char,
+    #[cfg(windows)]
+    f_output_size: unsafe extern "C" fn(*mut c_void, *mut i32, *mut i32) -> c_int,
     f_get_window_size: unsafe extern "C" fn(*mut c_void, *mut c_int, *mut c_int),
     f_poll_event: unsafe extern "C" fn(*mut c_void) -> c_int,
     f_destroy_texture: unsafe extern "C" fn(*mut c_void),
@@ -140,6 +145,8 @@ pub enum Input {
 /// Extra navigation keys understood by the timeline chart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NavKey {
+    QuickSave,
+    QuickLoad,
     /// Back to the story start.
     Home,
     /// Forward to the end of the current route.
@@ -191,7 +198,9 @@ fn cursor_bitmap(kind: u8) -> ([u8; 32], [u8; 32]) {
 
 /// SDL2 runtime names, tried in order. dyld does not search the Homebrew or
 /// MacPorts prefixes by default, so macOS also tries them by absolute path.
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+const SDL_LIBS: &[&str] = &["SDL2.dll"];
+#[cfg(not(any(windows, target_os = "macos")))]
 const SDL_LIBS: &[&str] = &["libSDL2-2.0.so.0", "libSDL2.so.0", "libSDL2.so", "libSDL2-2.0.so"];
 #[cfg(target_os = "macos")]
 const SDL_LIBS: &[&str] = &[
@@ -223,6 +232,14 @@ impl Sdl {
     }
 
     unsafe fn init_from(lib: *mut c_void, title: &str, tw: u32, th: u32) -> Option<Sdl> {
+        // Set before SDL_Init: do not let Windows enlarge a 96-DPI bitmap.
+        // SDL keeps pointer coordinates in window units; output_size() gives
+        // the actual number of pixels at the current monitor's scale.
+        #[cfg(windows)]
+        if let Some(p) = sym(lib, "SDL_SetHint") {
+            let set_hint: unsafe extern "C" fn(*const c_char, *const c_char) -> c_int = std::mem::transmute(p);
+            set_hint(b"SDL_WINDOWS_DPI_AWARENESS\0".as_ptr().cast(), b"permonitorv2\0".as_ptr().cast());
+        }
         let s_init = sym(lib, "SDL_Init")?;
         let f_create_window: unsafe extern "C" fn(*const c_char, c_int, c_int, c_int, c_int, u32) -> *mut c_void =
             std::mem::transmute(sym(lib, "SDL_CreateWindow")?);
@@ -287,7 +304,7 @@ impl Sdl {
             // window resizable. SDL/most window managers derive the maximize
             // button from this flag; fullscreen is deliberately controlled by
             // the in-game display-mode setting (or F11) instead.
-            SDL_WINDOW_SHOWN,
+            SDL_WINDOW_SHOWN | if cfg!(windows) { 0x2000 } else { 0 }, // SDL_WINDOW_ALLOW_HIGHDPI
         );
         if window.is_null() {
             return None;
@@ -332,6 +349,8 @@ impl Sdl {
             f_render_present,
             f_render_read_pixels,
             f_get_pixel_format_name,
+            #[cfg(windows)]
+            f_output_size: std::mem::transmute(sym(lib, "SDL_GetRendererOutputSize")?),
             f_get_window_size,
             f_poll_event,
             f_destroy_texture,
@@ -394,7 +413,6 @@ impl Sdl {
         let t0 = if Self::timing() { Some(std::time::Instant::now()) } else { None };
         unsafe {
             if surf.width != self.tex_w || surf.height != self.tex_h {
-                (self.f_destroy_texture)(self.texture);
                 let t = (self.f_create_texture)(
                     self.renderer,
                     SDL_PIXELFORMAT_RGBA32,
@@ -405,6 +423,7 @@ impl Sdl {
                 if t.is_null() {
                     return;
                 }
+                (self.f_destroy_texture)(self.texture);
                 self.texture = t;
                 self.tex_w = surf.width;
                 self.tex_h = surf.height;
@@ -454,9 +473,9 @@ impl Sdl {
     pub fn present_raw(&mut self, rgba: &[u8], w: u32, h: u32) {
         unsafe {
             if w != self.tex_w || h != self.tex_h {
-                (self.f_destroy_texture)(self.texture);
                 let t = (self.f_create_texture)(self.renderer, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STATIC, w as c_int, h as c_int);
                 if t.is_null() { return; }
+                (self.f_destroy_texture)(self.texture);
                 self.texture = t;
                 self.tex_w = w;
                 self.tex_h = h;
@@ -503,6 +522,8 @@ impl Sdl {
                         SDLK_7 => out = Input::Choice(7),
                         SDLK_8 => out = Input::Choice(8),
                         SDLK_9 => out = Input::Choice(9),
+                        62 if ev[13] == 0 => out = Input::Nav(NavKey::QuickSave), // SDL_SCANCODE_F5, ignore repeat
+                        66 if ev[13] == 0 => out = Input::Nav(NavKey::QuickLoad), // SDL_SCANCODE_F9
                         SDLK_HOME => out = Input::Nav(NavKey::Home),
                         SDLK_END => out = Input::Nav(NavKey::End),
                         SDLK_TAB => out = Input::Nav(NavKey::Tab),
@@ -726,6 +747,10 @@ fn fn_ptr<T>(&self, name: &str) -> Option<T> {
 
 /// SDL's window id on X11, then move that window. `SDL_GetWindowWMInfo` needs
 /// the library version filled in or it refuses.
+#[cfg(windows)]
+fn x11_move_resize(&self, _x: i32, _y: i32, _w: u32, _h: u32) {}
+
+#[cfg(not(windows))]
 fn x11_move_resize(&self, x: i32, y: i32, w: u32, h: u32) {
     let Some(get_ver) = self.fn_ptr::<unsafe extern "C" fn(*mut u8)>("SDL_GetVersion") else { return };
     let Some(get_info) =
@@ -783,6 +808,20 @@ fn x11_move_resize(&self, x: i32, y: i32, w: u32, h: u32) {
         let (mut w, mut h) = (0i32, 0i32);
         unsafe { (self.f_get_window_size)(self.window, &mut w, &mut h); }
         (w.max(1), h.max(1))
+    }
+
+    /// Physical render target on Windows, including after a monitor DPI change.
+    /// SDL mouse events stay in window coordinates, so surface_pos deliberately
+    /// divides by window_size, not by this value.
+    pub fn output_size(&self) -> (i32, i32) {
+        #[cfg(windows)]
+        {
+            let (mut w, mut h) = (0, 0);
+            if unsafe { (self.f_output_size)(self.renderer, &mut w, &mut h) } == 0 && w > 0 && h > 0 {
+                return (w, h);
+            }
+        }
+        self.window_size()
     }
 
     /// Map a pointer event's window coordinates onto the game surface

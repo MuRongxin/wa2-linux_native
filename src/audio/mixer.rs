@@ -9,16 +9,41 @@
 
 use std::collections::VecDeque;
 use std::io::Read;
+#[cfg(unix)]
 use std::os::fd::AsRawFd;
+#[cfg(unix)]
 unsafe extern "C" { fn fcntl(fd: i32, cmd: i32, ...) -> i32; }
 /// O_NONBLOCK; F_GETFL (3) and F_SETFL (4) agree across Linux and macOS, this does not.
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 const O_NONBLOCK: i32 = 0x800;
 #[cfg(target_os = "macos")]
 const O_NONBLOCK: i32 = 0x4;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdout, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
+
+#[cfg(unix)]
+fn read_ready(pipe: &mut ChildStdout, dst: &mut [u8]) -> std::io::Result<usize> { pipe.read(dst) }
+
+/// Windows anonymous pipes have no fcntl. There is a single reader, so a
+/// successful peek permits a read of at most this many bytes without blocking
+/// the mixer thread while holding its lock.
+#[cfg(windows)]
+fn read_ready(pipe: &mut ChildStdout, dst: &mut [u8]) -> std::io::Result<usize> {
+    use std::{ffi::c_void, io, os::windows::io::AsRawHandle, ptr::null_mut};
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn PeekNamedPipe(h: *mut c_void, data: *mut u8, len: u32, read: *mut u32, available: *mut u32, left: *mut u32) -> i32;
+    }
+    let mut available = 0;
+    if unsafe { PeekNamedPipe(pipe.as_raw_handle(), null_mut(), 0, null_mut(), &mut available, null_mut()) } == 0 {
+        let e = io::Error::last_os_error();
+        return if e.kind() == io::ErrorKind::BrokenPipe { Ok(0) } else { Err(e) };
+    }
+    if available == 0 { return Err(io::ErrorKind::WouldBlock.into()); }
+    let len = dst.len().min(available as usize);
+    pipe.read(&mut dst[..len])
+}
 
 pub const SAMPLE_RATE: u32 = 48_000;
 pub const CHANNELS: u16 = 2;
@@ -63,14 +88,17 @@ pub struct Stream {
 impl Stream {
     /// Spawn `ffmpeg -i <in> -f s16le -ar 48000 -ac 2 -` and stream-decode it.
     pub fn spawn_ffmpeg(input: &str, looping: bool) -> Option<Stream> {
-        let mut command = Command::new("ffmpeg");
+        let mut command = crate::platform::tool("ffmpeg");
         command.args(["-hide_banner", "-loglevel", "error"]);
         if looping { command.args(["-stream_loop", "-1"]); }
         let child = command.args(["-i", input, "-f", "s16le", "-ar", "48000", "-ac", "2", "-"])
             .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
         // O_NONBLOCK: no decoder may hold the mixer lock while waiting.
+        #[cfg(unix)]
+        {
         let fd = child.stdout.as_ref()?.as_raw_fd();
         unsafe { let flags = fcntl(fd, 3); if flags >= 0 { fcntl(fd, 4, flags | O_NONBLOCK); } }
+        }
         Some(Stream { label: input.to_string(), cat: CAT_ALL, carry: Vec::new(),
             child: Some(child), pcm: VecDeque::new(), volume: 1.0, looping, eos: false,
             ramp: None })
@@ -123,7 +151,7 @@ impl Mixer {
                             while !st.eos && st.pcm.len() < PCM_HIGH {
                                 let mut buf = [0u8; 4096];
                                 let Some(out) = st.child.as_mut().and_then(|c| c.stdout.as_mut()) else { break };
-                                match out.read(&mut buf) {
+                                match read_ready(out, &mut buf) {
                                     Ok(0) => {
                                         st.eos = true;
                                         // Decoder exited on its own: reap it, or every
@@ -136,7 +164,7 @@ impl Mixer {
                                     }
                                     Ok(n) => {
                                         st.carry.extend_from_slice(&buf[..n]);
-                                        let usable = st.carry.len() - (st.carry.len() % 2);
+                                        let usable = st.carry.len() - (st.carry.len() % (CHANNELS as usize * 2));
                                         for ch in st.carry[..usable].chunks_exact(2) {
                                             st.pcm.push_back(i16::from_le_bytes([ch[0], ch[1]]));
                                         }
